@@ -14,6 +14,7 @@ from .device import ZafroDevice
 from .exceptions import (
     ZafroApiError,
     ZafroAuthError,
+    ZafroBrokerRefusedError,
     ZafroConnectionError,
     ZafroError,
     ZafroTimeoutError,
@@ -42,6 +43,7 @@ __all__ = [
     "TemperatureUnit",
     "ZafroApiError",
     "ZafroAuthError",
+    "ZafroBrokerRefusedError",
     "ZafroClient",
     "ZafroConnectionError",
     "ZafroDevice",

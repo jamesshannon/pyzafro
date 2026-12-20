@@ -27,12 +27,7 @@ from pyzafro import ZafroClient, Mode
 
 async def main() -> None:
     async with aiohttp.ClientSession() as session:
-        client = ZafroClient(
-            session,
-            "you@example.com",
-            "password",
-            client_id="my-app-3f9c1a2b",  # see below
-        )
+        client = ZafroClient(session, "you@example.com", "password")
         devices = await client.async_get_devices()
         listener = asyncio.create_task(client.listen())
         await client.async_wait_connected()
@@ -55,10 +50,22 @@ asyncio.run(main())
 
 ## Behaviour
 
-**Pick a unique `client_id` and keep it.** The phone app connects as `app_{user_id}`. If
-you reuse that, the broker evicts whichever client connected first and the app and your
-code kick each other in a loop forever. Generate one value at setup, persist it, pass the
-same one every time.
+**This library and the phone app cannot be connected at the same time.** Since December
+2026 the broker accepts only one MQTT client id per account, `app_{user_id}`, which is
+the phone app's own, and it lets one connection hold an id at a time. Opening the app
+disconnects this library. The listener then waits two minutes before taking the
+connection back, so the app stays usable, and the wait doubles to a five-minute ceiling
+if the app takes it back again. When the library reconnects, it is the app's turn to
+lose the connection. Two copies of this library on one account take turns the same way.
+
+`client_id` overrides the id, and the broker refuses every other one, so leave it out.
+It stays in the signature so 1.4 callers keep working.
+
+**A refused connection is an error, not a retry.** If the broker answers CONNECT with a
+refusal no retry can change (not authorized, bad credentials, client id not valid),
+`listen()` raises `ZafroBrokerRefusedError` and `async_wait_connected()` raises the same
+at once, rather than timing out. It is not `ZafroAuthError`: the account password was
+accepted, and asking the user for it again would not help.
 
 **All state arrives over MQTT.** The REST device list contains no state at all — no
 temperature, no mode, not even online/offline. `async_refresh()` publishes a request and
@@ -128,8 +135,9 @@ but the package and your account.
 pyzafro-diagnose report -e you@example.com -o zafro-report.json
 ```
 
-Logs in, baselines every device, records for two minutes while you exercise the unit from
-the app, and writes a report. It names any wire field the library does not model, and
+Logs in, baselines every device, records for two minutes while you exercise the unit with
+its remote or its buttons, and writes a report. Not from the app: opening it disconnects
+the tool (see "Behaviour"). It names any wire field the library does not model, and
 tells you whether your model is in the capability table.
 
 The report contains **no serial, MAC, wifi SSID, device name, or room name**. Devices are

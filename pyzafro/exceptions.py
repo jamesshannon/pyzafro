@@ -4,6 +4,7 @@ This is the entire error contract a consumer needs. Home Assistant maps it as:
 
     ZafroAuthError        -> ConfigEntryAuthFailed   (reauth flow)
     ZafroConnectionError  -> ConfigEntryNotReady     (transient)
+    ZafroBrokerRefusedError -> ConfigEntryNotReady   (needs a fix, not a retry)
     ZafroTimeoutError     -> ConfigEntryNotReady
     ZafroUnsupportedError -> ServiceValidationError
 
@@ -24,6 +25,16 @@ class ZafroAuthError(ZafroError):
 
 class ZafroConnectionError(ZafroError):
     """A transient transport failure. Retrying is reasonable."""
+
+
+class ZafroBrokerRefusedError(ZafroError):
+    """The MQTT broker refused the connection, and retrying it will not help.
+
+    Not ZafroAuthError: the account password was accepted, and the broker's
+    credentials come from the cloud API. Asking the user for their password again
+    would not fix it. The cause is on the broker's side or in this library: a refused
+    client id, for example.
+    """
 
 
 class ZafroTimeoutError(ZafroConnectionError):

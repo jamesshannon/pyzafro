@@ -112,6 +112,35 @@ BASE_INFO_INTERVAL: Final = 300.0
 #: costs more than a reading that stays a minute stale.
 UNANSWERED_GRACE: Final = 90.0
 
+#: The only MQTT client id the broker accepts. Since December 2026 it refuses any
+#: other id with CONNACK "not authorized", whatever the credentials; until then any
+#: unique id worked. It is the id the phone app uses, and the broker lets one
+#: connection hold an id at a time, so the app and this library take the connection
+#: from each other. See EVICTED_MIN_DELAY.
+CLIENT_ID_TEMPLATE: Final = "app_{user_id}"
+
+#: CONNACK reason codes that will not change on a retry: unsupported protocol
+#: version, client id not valid, bad username or password, not authorized, bad
+#: authentication method. The broker answers a wrong client id with 134 under MQTT 5
+#: and 135 under 3.1.1. Anything else (server busy, quota, rate limit) is transient.
+BROKER_REFUSALS: Final = frozenset({132, 133, 134, 135, 140})
+
+#: DISCONNECT reason code for "session taken over": another client connected with
+#: this client id, which in practice means the phone app was opened.
+SESSION_TAKEN_OVER: Final = 142
+
+#: How long to stay off the broker after the phone app takes the connection over.
+#:
+#: Reconnecting at once would kick the app off in turn, so whoever opened it could not
+#: use it. Waiting gives the app the connection for a while. The wait doubles with each
+#: takeover in a row, up to RECONNECT_MAX_DELAY, so an app that keeps taking the
+#: connection back wins it for longer each time.
+EVICTED_MIN_DELAY: Final = 120.0
+
+#: How long a connection must hold before a takeover counts as a new one rather than
+#: the next in a row, so the wait goes back to EVICTED_MIN_DELAY.
+EVICTED_RESET_AFTER: Final = 600.0
+
 RECONNECT_MIN_DELAY: Final = 1.0
 RECONNECT_MAX_DELAY: Final = 300.0
 

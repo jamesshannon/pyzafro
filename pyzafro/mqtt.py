@@ -14,13 +14,19 @@ import ssl
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import aiomqtt
+from aiomqtt.exceptions import MqttConnectError
 
 from .const import (
+    BROKER_REFUSALS,
+    CLIENT_ID_TEMPLATE,
+    EVICTED_MIN_DELAY,
+    EVICTED_RESET_AFTER,
     OFFLINE_GRACE,
     PROBE_INTERVAL,
     RECONNECT_MAX_DELAY,
     RECONNECT_MIN_DELAY,
     RECONNECT_RESET_AFTER,
+    SESSION_TAKEN_OVER,
     TOPIC_LWT,
     TOPIC_REPLY,
     TOPIC_REQUEST,
@@ -28,7 +34,12 @@ from .const import (
     WS_PATH,
     WS_PORT,
 )
-from .exceptions import ZafroAuthError, ZafroConnectionError
+from .exceptions import (
+    ZafroAuthError,
+    ZafroBrokerRefusedError,
+    ZafroConnectionError,
+    ZafroError,
+)
 
 if TYPE_CHECKING:
     from .auth import Authenticator
@@ -55,6 +66,23 @@ def _loggable(frame: dict[str, Any]) -> dict[str, Any]:
             for key, value in result.items()
         },
     }
+
+
+def _reason_code(err: BaseException) -> int | None:
+    """Return the MQTT reason code behind an aiomqtt error, if it carries one.
+
+    A refused CONNECT carries it directly. A connection that ends mid-iteration raises
+    a generic "Disconnected during message iteration", with the broker's DISCONNECT
+    reason chained as the cause.
+    """
+    for candidate in (err, err.__cause__):
+        rc = getattr(candidate, "rc", None)
+        if rc is None:
+            continue
+        value = getattr(rc, "value", rc)
+        if isinstance(value, int):
+            return value
+    return None
 
 
 class _UnresponsiveError(Exception):
@@ -91,14 +119,18 @@ class ZafroMqtt:
         self,
         rest: ZafroRest,
         authenticator: Authenticator,
-        client_id: str,
+        client_id: str | None = None,
         *,
         host: str = WS_HOST,
         port: int = WS_PORT,
         path: str = WS_PATH,
         tls_context: ssl.SSLContext | None = None,
     ) -> None:
-        """Store connection parameters. Nothing connects until listen() runs."""
+        """Store connection parameters. Nothing connects until listen() runs.
+
+        `client_id` overrides the id the broker requires, `app_{user_id}`, and exists
+        only in case the broker relaxes that rule again. Leave it out.
+        """
         self._rest = rest
         self._auth = authenticator
         self._client_id = client_id
@@ -112,6 +144,11 @@ class ZafroMqtt:
         self._offline_handle: asyncio.TimerHandle | None = None
         self._unresponsive = asyncio.Event()
         self._connected_at: float | None = None
+        self._evicted_delay = EVICTED_MIN_DELAY
+        #: Set when listen() stops for good, with the reason in `_failure`, so a
+        #: caller in wait_connected() hears about it at once rather than at timeout.
+        self._stopped = asyncio.Event()
+        self._failure: ZafroError | None = None
 
     @property
     def connected(self) -> bool:
@@ -179,14 +216,21 @@ class ZafroMqtt:
     async def listen(self) -> None:
         """Connect, subscribe, and dispatch forever, reconnecting as needed.
 
-        Cancellation and ZafroAuthError propagate; every other failure is retried
-        with backoff. Bad credentials are not transient, and retrying them forever
-        would hide a password change from the consumer instead of letting it
-        re-prompt.
+        Cancellation, ZafroAuthError and ZafroBrokerRefusedError propagate; every
+        other failure is retried with backoff. Bad credentials are not transient, and
+        retrying them forever would hide a password change from the consumer instead
+        of letting it re-prompt. A broker refusal is not transient either, and
+        retrying it only hides it behind a timeout.
+
+        A takeover by another client using the same id (the phone app) is retried
+        after a longer wait, so the app can be used in the meantime.
         """
+        self._stopped.clear()
+        self._failure = None
         delay = RECONNECT_MIN_DELAY
         while True:
             self._connected_at = None
+            wait: float | None = None
             try:
                 await self._run_once()
             except asyncio.CancelledError:
@@ -196,15 +240,16 @@ class ZafroMqtt:
                 # which then reads as a unit that went unreachable rather than a
                 # Home Assistant that was asked to stop.
                 self._handle_shutdown()
+                self._stop(ZafroConnectionError("The MQTT listener was stopped"))
                 raise
-            except ZafroAuthError:
+            except ZafroAuthError as err:
                 # Not retried, so there is nothing to wait out, and the devices really
                 # are out of reach until the consumer re-authenticates.
-                self._handle_disconnect(may_return=False)
+                self._handle_disconnect(may_return=False, reason="credentials rejected")
+                self._stop(err)
                 raise
             except (aiomqtt.MqttError, _UnresponsiveError) as err:
-                _LOGGER.debug("MQTT connection lost: %s", err)
-                self._handle_disconnect(may_return=True)
+                wait = self._handle_transport_error(err)
             except Exception:
                 _LOGGER.exception("Unexpected MQTT failure")
                 self._handle_disconnect(may_return=True)
@@ -212,20 +257,82 @@ class ZafroMqtt:
             if self._held_long_enough():
                 delay = RECONNECT_MIN_DELAY
 
-            jittered = delay * (0.8 + random.random() * 0.4)  # noqa: S311
-            _LOGGER.debug("Reconnecting to MQTT in %.1fs", jittered)
-            await asyncio.sleep(jittered)
-            delay = min(delay * 2, RECONNECT_MAX_DELAY)
+            if wait is None:
+                wait = delay * (0.8 + random.random() * 0.4)  # noqa: S311
+                delay = min(delay * 2, RECONNECT_MAX_DELAY)
+                _LOGGER.debug("Reconnecting to MQTT in %.1fs", wait)
+            await asyncio.sleep(wait)
+
+    def _handle_transport_error(
+        self, err: aiomqtt.MqttError | _UnresponsiveError
+    ) -> float | None:
+        """Tear down after a transport failure, and pick the wait before the next try.
+
+        Raises ZafroBrokerRefusedError for a refusal no retry can change. Returns the
+        longer wait after a takeover, or None for the ordinary backoff.
+        """
+        code = _reason_code(err)
+        if isinstance(err, MqttConnectError) and code in BROKER_REFUSALS:
+            # The broker's own words can say "bad user name or password", which
+            # reads as the account password. That was accepted moments ago: the
+            # broker credentials come from the cloud API, not from the user.
+            refused = ZafroBrokerRefusedError(
+                f"The MQTT broker refused the connection ({err}). The account "
+                "login succeeded, so this is not the account password"
+            )
+            self._handle_disconnect(
+                may_return=False, reason="broker refused the connection"
+            )
+            self._stop(refused)
+            raise refused from err
+
+        self._handle_disconnect(may_return=True)
+        if code != SESSION_TAKEN_OVER:
+            _LOGGER.debug("MQTT connection lost: %s", err)
+            return None
+        wait = self._next_evicted_delay()
+        _LOGGER.info(
+            "Another client took over this account's MQTT connection, usually the "
+            "Zafro app; reconnecting in %.0fs",
+            wait,
+        )
+        return wait
+
+    def _next_evicted_delay(self) -> float:
+        """Return how long to wait after a takeover, and lengthen the next one.
+
+        A takeover after a connection that held for a while starts again from the
+        minimum; one straight after reconnecting means the app is still open, and
+        the wait doubles.
+        """
+        held = self._held_for()
+        if held is not None and held >= EVICTED_RESET_AFTER:
+            self._evicted_delay = EVICTED_MIN_DELAY
+        wait = self._evicted_delay * (0.8 + random.random() * 0.4)  # noqa: S311
+        self._evicted_delay = min(self._evicted_delay * 2, RECONNECT_MAX_DELAY)
+        return wait
+
+    def _stop(self, failure: ZafroError) -> None:
+        """Record why listen() is ending for good, waking wait_connected()."""
+        self._failure = failure
+        self._stopped.set()
 
     async def _run_once(self) -> None:
         """One connection lifetime: connect, subscribe, dispatch until it drops."""
         credentials = await self._rest.async_get_mqtt_credentials()
+        client_id = self._client_id or CLIENT_ID_TEMPLATE.format(
+            user_id=self._auth.user_id
+        )
         client = aiomqtt.Client(
             hostname=self._host,
             port=self._port,
             username=credentials.username,
             password=credentials.password,
-            identifier=self._client_id,
+            identifier=client_id,
+            # MQTT 5 so that a takeover arrives as "session taken over". Under 3.1.1
+            # the broker's DISCONNECT is a protocol error to paho, logged at ERROR and
+            # reported as "unspecified error", the same as any other failure.
+            protocol=aiomqtt.ProtocolVersion.V5,
             transport="websockets",
             websocket_path=self._path,
             tls_context=await self._async_tls_context(),
@@ -240,7 +347,7 @@ class ZafroMqtt:
             self._connected.set()
             _LOGGER.debug(
                 "MQTT connected as %s, subscribed to %d topics",
-                self._client_id,
+                client_id,
                 len(self._sinks),
             )
             # Deltas missed while disconnected are never replayed, so every device
@@ -257,10 +364,14 @@ class ZafroMqtt:
         talks for hours and then drops a socket. A connection that held is evidence
         the next attempt will succeed, so the next attempt should not be made to wait.
         """
+        held = self._held_for()
+        return held is not None and held >= RECONNECT_RESET_AFTER
+
+    def _held_for(self) -> float | None:
+        """Seconds the connection that just ended was up, or None if it never was."""
         if self._connected_at is None:
-            return False
-        held = asyncio.get_running_loop().time() - self._connected_at
-        return held >= RECONNECT_RESET_AFTER
+            return None
+        return asyncio.get_running_loop().time() - self._connected_at
 
     async def _dispatch_until_lost(self, client: aiomqtt.Client) -> None:
         """Route inbound frames until the socket drops or is declared dead.
@@ -382,22 +493,29 @@ class ZafroMqtt:
             result = frame.get("result")
             sink.handle_frame(cmd, result if isinstance(result, dict) else {})
 
-    def _handle_disconnect(self, *, may_return: bool) -> None:
+    def _handle_disconnect(self, *, may_return: bool, reason: str = "") -> None:
         """Tear down the dead connection, deciding when devices become unavailable.
 
         A retryable drop usually resolves in a second or two, so the availability
         change waits `OFFLINE_GRACE` and is cancelled outright if the reconnect beats
         it. Without that, every routine websocket drop flaps the consumer's whole
         device set — visible, alarming, and over before anyone can read it.
+
+        A drop nothing will retry (`may_return=False`) reports at once, with `reason`.
+        That includes a failure before CONNACK while a timer from an earlier drop is
+        still pending: there is no reconnect left for the timer to wait for.
         """
         self._client = None
-        if not self._connected.is_set():
-            # Never got as far as CONNACK, so nothing was reported reachable and
-            # any timer from the drop that started this retry loop still stands.
-            return
+        was_connected = self._connected.is_set()
         self._connected.clear()
         if not may_return:
-            self._mark_all_offline("credentials rejected")
+            if was_connected or self._offline_handle is not None:
+                self._cancel_offline()
+                self._mark_all_offline(reason)
+            return
+        if not was_connected:
+            # Never got as far as CONNACK, so nothing was reported reachable and
+            # any timer from the drop that started this retry loop still stands.
             return
         self._offline_handle = asyncio.get_running_loop().call_later(
             OFFLINE_GRACE,
@@ -447,8 +565,24 @@ class ZafroMqtt:
             raise ZafroConnectionError(f"Publish to {topic} failed: {err}") from err
 
     async def wait_connected(self, timeout: float) -> None:
-        """Block until the broker connection is up, or raise."""
+        """Block until the broker connection is up, or raise.
+
+        Raises the listener's own error as soon as it stops for good, rather than
+        waiting out `timeout` on a connection that is no longer being attempted.
+        """
+        connected = asyncio.ensure_future(self._connected.wait())
+        stopped = asyncio.ensure_future(self._stopped.wait())
         try:
-            await asyncio.wait_for(self._connected.wait(), timeout)
-        except TimeoutError as err:
-            raise ZafroConnectionError("Timed out connecting to the broker") from err
+            await asyncio.wait(
+                (connected, stopped),
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            connected.cancel()
+            stopped.cancel()
+        if self._connected.is_set():
+            return
+        if self._failure is not None:
+            raise self._failure
+        raise ZafroConnectionError("Timed out connecting to the broker")

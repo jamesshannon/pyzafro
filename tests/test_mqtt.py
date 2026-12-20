@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import ssl
 import threading
 from typing import Any
 
+import aiomqtt
 import pytest
+from aiomqtt.exceptions import MqttCodeError, MqttConnectError
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
 
+from pyzafro import const
 from pyzafro import mqtt as mqtt_module
-from pyzafro.exceptions import ZafroConnectionError
+from pyzafro.exceptions import (
+    ZafroAuthError,
+    ZafroBrokerRefusedError,
+    ZafroConnectionError,
+)
 from pyzafro.mqtt import ZafroMqtt
+from pyzafro.rest import MqttCredentials
 
 
 def _mqtt(**kwargs: Any) -> ZafroMqtt:
@@ -407,6 +418,191 @@ async def test_an_outage_from_the_transport_says_so(caplog) -> None:
     transport, sink = _connected_transport()
 
     with caplog.at_level(logging.DEBUG, logger="pyzafro.mqtt"):
-        transport._handle_disconnect(may_return=False)
+        transport._handle_disconnect(may_return=False, reason="credentials rejected")
 
     assert sink.reasons == ["credentials rejected"]
+
+
+# --- refusals, takeovers and the client id -------------------------------------------
+
+
+def _refused(code: int) -> MqttConnectError:
+    """Build what aiomqtt raises when the broker answers CONNECT with a refusal."""
+    return MqttConnectError(ReasonCode(PacketTypes.CONNACK, identifier=code))
+
+
+def _taken_over() -> aiomqtt.MqttError:
+    """Build what iteration raises when another client connects with the same id."""
+    err = aiomqtt.MqttError("Disconnected during message iteration")
+    err.__cause__ = MqttCodeError(
+        ReasonCode(PacketTypes.DISCONNECT, identifier=142), "Unexpected disconnection"
+    )
+    return err
+
+
+async def test_a_broker_refusal_is_raised_rather_than_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #2: a refused client id was retried forever and surfaced as a timeout.
+
+    The broker answered every CONNECT with "not authorized" and the listener backed
+    off and tried again, so all anyone saw was "Timed out connecting to the broker"
+    thirty seconds later, with the cause only in a debug log.
+    """
+    transport, _ = _connected_transport()
+    sleeps: list[float] = []
+
+    async def _record(seconds: float) -> None:
+        sleeps.append(seconds)
+        raise _StopError
+
+    async def _refuse() -> None:
+        raise _refused(135)
+
+    monkeypatch.setattr(mqtt_module.asyncio, "sleep", _record)
+    transport._run_once = _refuse  # type: ignore[method-assign]
+
+    with pytest.raises(ZafroBrokerRefusedError, match="Not authorized") as raised:
+        await transport.listen()
+    assert sleeps == []
+    # The broker can word this as a bad password; the user's password was accepted.
+    assert "not the account password" in str(raised.value)
+
+
+async def test_a_busy_broker_is_still_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only refusals a retry cannot change are fatal; "server busy" is not one."""
+    transport, _ = _connected_transport()
+
+    async def _stop(_seconds: float) -> None:
+        raise _StopError
+
+    async def _busy() -> None:
+        raise _refused(137)
+
+    monkeypatch.setattr(mqtt_module.asyncio, "sleep", _stop)
+    transport._run_once = _busy  # type: ignore[method-assign]
+
+    with pytest.raises(_StopError):
+        await transport.listen()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (_refused(135), ZafroBrokerRefusedError),
+        (ZafroAuthError("password changed"), ZafroAuthError),
+    ],
+)
+async def test_waiting_for_a_connection_hears_why_the_listener_stopped(
+    failure: Exception, expected: type[Exception]
+) -> None:
+    """A listener that has given up must not leave its caller waiting out a timeout.
+
+    Both fatal paths used to: wait_connected() only watched for success, so it sat
+    out its full timeout and then reported a timeout, whatever the real reason.
+    """
+    transport = _mqtt()
+
+    async def _fail() -> None:
+        raise failure
+
+    transport._run_once = _fail  # type: ignore[method-assign]
+    listener = asyncio.create_task(transport.listen())
+    try:
+        async with asyncio.timeout(1):
+            with pytest.raises(expected):
+                await transport.wait_connected(30)
+    finally:
+        listener.cancel()
+        with contextlib.suppress(BaseException):
+            await listener
+
+
+async def test_a_refusal_after_a_drop_reports_offline_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The grace timer waits for a reconnect, and after a refusal none is coming."""
+    monkeypatch.setattr(mqtt_module, "OFFLINE_GRACE", 60)
+    transport, sink = _connected_transport()
+    transport._handle_disconnect(may_return=True)
+
+    async def _refuse() -> None:
+        raise _refused(135)
+
+    transport._run_once = _refuse  # type: ignore[method-assign]
+    async with asyncio.timeout(1):
+        with pytest.raises(ZafroBrokerRefusedError):
+            await transport.listen()
+
+    assert sink.reasons == ["broker refused the connection"]
+    assert transport._offline_handle is None
+
+
+async def test_a_takeover_waits_long_enough_to_let_the_app_be_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leave the phone app the connection for a while after it takes it.
+
+    Taking it straight back would kick the app off in turn. The wait doubles while
+    takeovers keep coming, and starts over once a connection has held.
+    """
+    transport, _ = _connected_transport()
+    waits: list[float] = []
+    monkeypatch.setattr(mqtt_module.random, "random", lambda: 0.5)  # no jitter
+
+    async def _record(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 5:
+            raise _StopError
+
+    async def _taken() -> None:
+        # The fifth connection holds long enough to count as a fresh start.
+        age = const.EVICTED_RESET_AFTER + 1 if len(waits) == 4 else 0.0
+        transport._connected_at = asyncio.get_running_loop().time() - age
+        raise _taken_over()
+
+    monkeypatch.setattr(mqtt_module.asyncio, "sleep", _record)
+    transport._run_once = _taken  # type: ignore[method-assign]
+    with pytest.raises(_StopError):
+        await transport.listen()
+
+    floor = const.EVICTED_MIN_DELAY
+    ceiling = const.RECONNECT_MAX_DELAY
+    assert waits == [floor, floor * 2, ceiling, ceiling, floor]
+
+
+class _FakeAuth:
+    user_id = 17
+
+
+class _FakeRest:
+    async def async_get_mqtt_credentials(self) -> MqttCredentials:
+        return MqttCredentials(username="u", password="p")  # noqa: S106
+
+
+async def test_the_broker_is_asked_for_the_only_id_it_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Connect as `app_{user_id}`, over MQTT 5.
+
+    Since December 2026 the broker refuses every other id, and MQTT 5 is what lets
+    a takeover be told apart from any other drop.
+    """
+    seen: dict[str, Any] = {}
+
+    def _client(**kwargs: Any) -> None:
+        seen.update(kwargs)
+        raise _StopError
+
+    monkeypatch.setattr(mqtt_module.aiomqtt, "Client", _client)
+    transport = ZafroMqtt(
+        _FakeRest(),  # type: ignore[arg-type]
+        _FakeAuth(),  # type: ignore[arg-type]
+        tls_context=ssl.create_default_context(),
+    )
+
+    with pytest.raises(_StopError):
+        await transport._run_once()
+
+    assert seen["identifier"] == "app_17"
+    assert seen["protocol"] is aiomqtt.ProtocolVersion.V5

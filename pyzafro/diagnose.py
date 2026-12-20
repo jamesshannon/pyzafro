@@ -31,7 +31,6 @@ import getpass
 import json
 import logging
 import os
-import secrets
 import sys
 import time
 from dataclasses import asdict
@@ -197,12 +196,7 @@ async def _connect(
 ) -> tuple[aiohttp.ClientSession, asyncio.Task[None], list[ZafroDevice]]:
     """Log in, enumerate, and bring the MQTT connection up."""
     session = aiohttp.ClientSession()
-    client = ZafroClient(
-        session,
-        args.email,
-        args.password,
-        client_id=f"diag-{secrets.token_hex(6)}",
-    )
+    client = ZafroClient(session, args.email, args.password)
     try:
         await client.async_authenticate()
         devices = await client.async_get_devices()
@@ -262,8 +256,9 @@ async def _cmd_report(args: argparse.Namespace) -> int:
             await _baseline(device)
 
         print(
-            f"Listening for {args.seconds}s. Exercise the unit from the app now — "
-            "change mode, speed, setpoint, swing — so the report covers more fields.",
+            f"Listening for {args.seconds}s. Exercise the unit with its remote or "
+            "its buttons now — change mode, speed, setpoint, swing — so the report "
+            "covers more fields. Not from the app: opening it disconnects this tool.",
             file=sys.stderr,
         )
         await asyncio.sleep(args.seconds)
@@ -358,7 +353,8 @@ async def _cmd_watch(args: argparse.Namespace) -> int:
             await _baseline(device)
         print(
             f"\nWatching {len(devices)} device(s) for {args.seconds}s. "
-            "Change things in the app or on the unit.\n",
+            "Change things with the remote or on the unit. Opening the app "
+            "disconnects this tool.\n",
             file=sys.stderr,
         )
         await asyncio.sleep(args.seconds)

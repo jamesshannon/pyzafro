@@ -24,17 +24,18 @@ class ZafroClient:
 
     Typical use::
 
-        client = ZafroClient(session, email, password, client_id="ha-3f9c1a2b")
+        client = ZafroClient(session, email, password)
         devices = await client.async_get_devices()
         listener = asyncio.create_task(client.listen())
         for device in devices:
             await device.async_refresh_base_info()
             await device.async_refresh()
 
-    `client_id` must be stable across restarts and unique per installation. The
-    phone app uses ``app_{user_id}``; reusing it makes the broker evict whichever
-    client connected first, so the app and this library kick each other in a loop.
-    Generate one once, store it, and pass the same value every time.
+    The broker accepts only one MQTT client id per account, ``app_{user_id}``, which
+    is also the phone app's. One connection holds it at a time: opening the app
+    disconnects this client, and the listener waits a few minutes before taking the
+    connection back. Leave `client_id` out; it overrides that id, and the broker
+    refuses any other.
     """
 
     def __init__(
@@ -43,7 +44,7 @@ class ZafroClient:
         email: str,
         password: str,
         *,
-        client_id: str,
+        client_id: str | None = None,
         base_url: str = BASE_URL,
         ws_host: str = WS_HOST,
         ws_port: int = WS_PORT,
